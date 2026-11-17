@@ -709,6 +709,16 @@
         - src: "{{ dotfiles_root }}/tmux/tmux.conf"
           dest: "{{ home_dir }}/.tmux.conf"
 
+    - name: Link dotfiles scripts into ~/.local/bin
+      ansible.builtin.file:
+        src: "{{ dotfiles_root }}/scripts/{{ item }}"
+        dest: "{{ home_dir }}/.local/bin/{{ item }}"
+        state: link
+        force: true
+      loop:
+        - paste-image
+        - clip-image-b64
+
     - name: Install tmux plugin manager
       ansible.builtin.git:
         repo: https://github.com/tmux-plugins/tpm

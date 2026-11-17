@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Save a base64-encoded file pasted into the terminal (e.g. a screenshot).
+
+Run it, or press prefix+P in tmux, then paste base64 text, for example what
+the macOS helper clip-image-b64 puts on the clipboard. It finishes on its own
+about 1.5 seconds after the paste ends. Ctrl-D also finishes, and Ctrl-C cancels.
+
+The pasted text is not echoed, so megabytes of base64 don't flood the screen.
+The terminal is put in non-canonical mode, so a long unwrapped line isn't cut
+at the tty's 4096-byte line limit. A data URI ("data:image/png;base64,...")
+and URL-safe base64 are accepted too.
+
+Usage: paste-image [--wait]
+  --wait  wait for a key press before exiting (for tmux popups)
+Env:   PASTE_DIR  output directory (default ~/Downloads/pastes)
+"""
+import base64
+import binascii
+import datetime
+import os
+import re
+import select
+import struct
+import subprocess
+import sys
+import termios
+import tty
+
+IDLE_SECONDS = 1.5
+OUT_DIR = os.path.expanduser(os.environ.get("PASTE_DIR", "~/Downloads/pastes"))
+PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
+MAGIC = [
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpg"),
+    (b"GIF8", "gif"),
+    (b"%PDF", "pdf"),
+]
+
+
+def file_ext(data):
+    for magic, ext in MAGIC:
+        if data.startswith(magic):
+            return ext
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return "bin"
+
+
+def read_paste(fd):
+    """Read until the paste goes idle, the bracketed-paste end marker, or Ctrl-D."""
+    chunks, received = [], 0
+    while True:
+        ready, _, _ = select.select([fd], [], [], IDLE_SECONDS if received else None)
+        if not ready:
+            break
+        chunk = os.read(fd, 1 << 16)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        received += len(chunk)
+        sys.stderr.write(f"\rReceived {received / 1024:,.0f} KB")
+        sys.stderr.flush()
+        if b"\x04" in chunk or PASTE_END in b"".join(chunks[-2:]):
+            break
+    sys.stderr.write("\n")
+    return b"".join(chunks)
+
+
+def decode(raw):
+    text = raw.replace(PASTE_START, b"").replace(PASTE_END, b"")
+    data_uri = re.search(rb"base64,", text)
+    if data_uri:
+        text = text[data_uri.end():]
+    b64 = re.sub(rb"[^A-Za-z0-9+/_=-]", b"", text).replace(b"-", b"+").replace(b"_", b"/")
+    b64 = b64.rstrip(b"=")
+    return base64.b64decode(b64 + b"=" * (-len(b64) % 4), validate=True)
+
+
+def describe(data, ext):
+    size = f"{len(data) / 1024:,.0f} KB"
+    if ext == "png" and len(data) >= 24:
+        width, height = struct.unpack(">II", data[16:24])
+        return f"{width}x{height} PNG, {size}"
+    return f"{ext.upper()}, {size}"
+
+
+def main():
+    wait = "--wait" in sys.argv[1:]
+    fd = sys.stdin.fileno()
+    saved_tty = termios.tcgetattr(fd) if os.isatty(fd) else None
+    status = 1
+    try:
+        if saved_tty:
+            tty.setcbreak(fd)  # no echo, no line buffering; Ctrl-C still interrupts
+            sys.stdout.write("\x1b[?2004h")  # ask for bracketed paste markers
+        print("Paste base64 now (Ctrl-C to cancel)...")
+        sys.stdout.flush()
+        raw = read_paste(fd)
+        data = decode(raw)
+        if not data:
+            raise ValueError("nothing was pasted")
+        ext = file_ext(data)
+        os.makedirs(OUT_DIR, exist_ok=True)
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(OUT_DIR, f"paste-{stamp}.{ext}")
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(data)
+        print(f"Saved {describe(data, ext)} to:\n{path}")
+        if os.environ.get("TMUX"):
+            subprocess.run(["tmux", "set-buffer", path], check=False)
+            print("(path copied to the tmux buffer: prefix+] pastes it)")
+        status = 0
+    except KeyboardInterrupt:
+        print("\nCancelled.")
+    except (binascii.Error, ValueError) as err:
+        print(f"Could not decode the paste as base64: {err}")
+    finally:
+        if saved_tty:
+            sys.stdout.write("\x1b[?2004l")
+            sys.stdout.flush()
+            if wait:
+                termios.tcflush(fd, termios.TCIFLUSH)  # drop any paste leftovers
+                print("Press any key to close.")
+                sys.stdout.flush()
+                try:
+                    os.read(fd, 1)
+                except KeyboardInterrupt:
+                    pass
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved_tty)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

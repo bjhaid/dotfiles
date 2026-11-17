@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# macOS only. Put an image on the clipboard as base64 text, ready to paste into
+# paste-image (prefix+P in tmux) on a remote host.
+#
+# Usage: clip-image-b64            # use the image on the clipboard
+#        clip-image-b64 shot.png   # use an image file
+#
+# Images larger than CLIP_MAX_PX (default 2000) on their longest side are
+# shrunk first, so the paste stays small enough to send quickly over SSH.
+# Uses only built-in tools (osascript, sips, base64, pbcopy).
+set -euo pipefail
+
+max_px="${CLIP_MAX_PX:-2000}"
+tmp="$(mktemp -t clip-image).png"
+trap 'rm -f "$tmp"' EXIT
+
+if [[ $# -gt 0 ]]; then
+  sips -s format png "$1" --out "$tmp" >/dev/null
+else
+  if ! osascript \
+      -e "set f to open for access POSIX file \"$tmp\" with write permission" \
+      -e 'set eof f to 0' \
+      -e 'write (the clipboard as «class PNGf») to f' \
+      -e 'close access f' >/dev/null 2>&1; then
+    echo "No image on the clipboard (copy one, e.g. with Cmd+Ctrl+Shift+4)." >&2
+    exit 1
+  fi
+fi
+
+width="$(sips -g pixelWidth "$tmp" | awk '/pixelWidth/ {print $2}')"
+height="$(sips -g pixelHeight "$tmp" | awk '/pixelHeight/ {print $2}')"
+if (( width > max_px || height > max_px )); then
+  sips -Z "$max_px" "$tmp" >/dev/null
+fi
+
+base64 -i "$tmp" | pbcopy
+echo "Copied $(sips -g pixelWidth -g pixelHeight "$tmp" | awk '/pixel/ {printf "%s%s", sep, $2; sep="x"}') PNG as $(( $(pbpaste | wc -c) / 1024 )) KB of base64. Now press prefix+P in tmux and paste."
