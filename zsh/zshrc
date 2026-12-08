@@ -124,6 +124,7 @@ export PIPENV_MAX_DEPTH=10
 export PATH="$PATH:/usr/local/share/npm/bin"
 export PATH="$PATH:$HOME/.cargo/bin"
 export PATH="$HOME/.local/bin:$PATH"
+export CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1
 
 autoload edit-command-line
 zle -N edit-command-line
